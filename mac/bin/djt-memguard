@@ -45,6 +45,17 @@ cmd_top() {
   printf '\n  total reclaimable: %s GB\n\n' "$(reclaimable_total_gb)"
 }
 
+cmd_culprits() {
+  refresh_owner_cache force
+  print_culprits "$OWNERS_CACHE" "$STALE_SESSION_DAYS"
+  local findings; findings=$(current_findings)
+  if [ -n "$findings" ]; then
+    printf '\n\033[1mFindings\033[0m\n'
+    echo "$findings" | sed 's/^/  - /'
+  fi
+  echo
+}
+
 cmd_reclaim() {
   if [ "${1:-}" = "--safe" ]; then
     local target="${2:-${RECLAIM_TARGET_GB:-4}}"
@@ -149,6 +160,7 @@ case "${1:-status}" in
   status)          cmd_status ;;
   json)            eval "$(memguard_probe)"; resolve_tier; write_state_json; cat "$STATE_JSON" ;;
   top)             cmd_top ;;
+  culprits)        cmd_culprits ;;
   relief)          ENABLE_PURGE=1; soft_relief; echo "file cache dropped — this does not free app memory; use 'reclaim --safe'" ;;
   reclaim)         shift; cmd_reclaim "$@" ;;
   pause)           shift; cmd_pause "$@" ;;
@@ -164,6 +176,7 @@ djt-memguard <command>
 
   status             current tier and all metrics (default)
   top                what is reclaimable, and what is protected
+  culprits           memory by owner (claude sessions, apps, Docker) and what to do
   relief             drop the file cache (purge); does not free app memory
   reclaim <pid>      terminate one idle renderer, re-checked against protection
   reclaim --safe [gb]  reclaim SAFE candidates until roughly [gb] is freed (default 4)

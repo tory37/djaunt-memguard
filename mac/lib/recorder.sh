@@ -18,7 +18,7 @@ record_incident() {
   file="$INCIDENT_DIR/$stamp-$tier_name.txt"
 
   # Force a fresh sample; a cached one could be up to a minute stale.
-  refresh_footprint_cache force
+  refresh_owner_cache force
 
   {
     echo "Djaunt MemGuard incident"
@@ -30,23 +30,11 @@ record_incident() {
     echo "swap growth ${SWAP_GROWTH_GB_PER_MIN} GB/min  compressor ${COMPRESSOR_GB} GB"
     echo "wired ${WIRED_GB} GB  boot disk free ${DISK_FREE_GB} GB"
     echo
-    echo "=== by application (physical footprint) ==="
-    classify_processes | awk -F'|' '
-      {
-        app = "other"
-        if      ($6 ~ /Code Helper|Visual Studio Code/) app = "VS Code"
-        else if ($6 ~ /Cursor/)                         app = "Cursor"
-        else if ($6 ~ /Google Chrome/)                  app = "Chrome"
-        else if ($6 ~ /[Ff]irefox|plugin-container/)    app = "Firefox"
-        else if ($6 ~ /claude/)                         app = "claude agents"
-        else if ($6 ~ /Slack/)                          app = "Slack"
-        else if ($6 ~ /Discord/)                        app = "Discord"
-        else if ($6 ~ /Virtualization|qemu|docker/)     app = "VMs"
-        else if ($6 ~ /node/)                           app = "node"
-        total[app] += $2; count[app]++
-      }
-      END { for (a in total) printf "%9.2f GB  %-14s (%d procs)\n", total[a] / 1048576, a, count[a] }' \
-      | sort -rn
+    echo "=== by owner (physical footprint) ==="
+    rolled_up_owners "$OWNERS_CACHE" | head -15 | awk -F'|' '{ printf "%9.2f GB  %-16s %s (%d procs)\n", $4 / 1048576, $1, $3, $5 }'
+    echo
+    echo "=== findings ==="
+    current_findings
     echo
     echo "=== 25 largest processes ==="
     classify_processes | sort -t'|' -k2,2nr | head -25 | awk -F'|' '

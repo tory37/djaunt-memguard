@@ -135,6 +135,7 @@ SwiftBar, no dependencies.
 ```
 djt-memguard status             current tier and all metrics
 djt-memguard top                what is reclaimable, and what is protected
+djt-memguard culprits           memory by owner (claude sessions, apps, Docker) and what to do
 djt-memguard relief             drop the file cache (does not free app memory)
 djt-memguard reclaim <pid>      terminate one idle renderer, re-checked first
 djt-memguard reclaim --safe [gb] reclaim SAFE candidates until ~gb is freed (default 4)

@@ -30,6 +30,8 @@ mkdir -p "$MEMGUARD_STATE_DIR"
 . "$MEMGUARD_HOME/lib/recorder.sh"
 # shellcheck disable=SC1091
 . "$MEMGUARD_HOME/lib/owners.sh"
+# shellcheck disable=SC1091
+. "$MEMGUARD_HOME/lib/culprits.sh"
 
 is_paused() {
   [ -f "$PAUSE_FILE" ] || return 1
@@ -47,6 +49,7 @@ json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 # Snapshot the daemon's view for the menu bar app to read.
 write_state_json() {
   local tmp="$STATE_JSON.tmp"
+  refresh_owner_cache
   {
     printf '{\n'
     printf '  "epoch": %s,\n' "$EPOCH"
@@ -65,6 +68,9 @@ write_state_json() {
     printf '  "disk_free_gb": %s,\n' "$DISK_FREE_GB"
     printf '  "paused": %s,\n' "$(is_paused && echo true || echo false)"
     printf '  "reclaimable_gb": %s,\n' "$(reclaimable_total_gb)"
+    printf '  "owners": [%s],\n' "$(owners_json 8)"
+    printf '  "sessions": [%s],\n' "$(sessions_json)"
+    printf '  "findings": [%s],\n' "$(findings_json)"
     printf '  "candidates": [\n'
     reclaim_candidates | head -14 | awk -F'|' '
       BEGIN { first = 1 }
