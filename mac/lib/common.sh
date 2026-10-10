@@ -68,6 +68,7 @@ write_state_json() {
     printf '  "disk_free_gb": %s,\n' "$DISK_FREE_GB"
     printf '  "paused": %s,\n' "$(is_paused && echo true || echo false)"
     printf '  "reclaimable_gb": %s,\n' "$(reclaimable_total_gb)"
+    printf '  "reclaim_target_gb": %s,\n' "$(reclaim_target_gb "$LOAD_PCT" "$MEM_TOTAL_GB" "$WARN_LOAD_PCT" "$(safe_reclaimable_gb)")"
     printf '  "owners": [%s],\n' "$(owners_json 8)"
     printf '  "sessions": [%s],\n' "$(sessions_json)"
     printf '  "findings": [%s],\n' "$(findings_json)"

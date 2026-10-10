@@ -95,13 +95,37 @@ reclaim_pid() {
     || { echo "failed to signal pid $target" >&2; return 1; }
 }
 
+safe_reclaimable_gb() {
+  reclaim_candidates | awk -F'|' '$5 == "SAFE" { s += $2 } END { printf "%.2f", s / 1048576 }'
+}
+
+# GB to reclaim so load lands RECLAIM_MARGIN_PCT points under WARN.
+# Never less than RECLAIM_FLOOR_GB (a manual click should always free
+# something), never more than the safe candidates can give.
+reclaim_target_gb() {
+  local load_pct="$1" mem_total_gb="$2" warn_load_pct="$3" safe_available_gb="$4"
+  awk -v load="$load_pct" -v total="$mem_total_gb" -v warn="$warn_load_pct"       -v margin="${RECLAIM_MARGIN_PCT:-5}" -v floor="${RECLAIM_FLOOR_GB:-2}" -v available="$safe_available_gb" '
+    BEGIN {
+      needed = (load - (warn - margin)) / 100 * total
+      if (needed < floor) needed = floor
+      if (needed > available) needed = available
+      printf "%.1f", needed
+    }'
+}
+
 # Reclaims safe candidates until the target is met. Never touches RISKY ones.
+# With dry_run=1 it prints what it would reclaim and signals nothing.
 reclaim_safe_until() {
-  local target_gb="$1" freed_kb=0
+  local target_gb="$1" dry_run="${2:-0}" freed_kb=0
   while IFS='|' read -r status rss pid cpu risk comm; do
     [ "$risk" = "SAFE" ] || continue
     awk -v f="$freed_kb" -v t="$target_gb" 'BEGIN { exit !(f / 1048576 >= t) }' && break
-    reclaim_pid "$pid" >/dev/null 2>&1 && freed_kb=$((freed_kb + rss))
+    if [ "$dry_run" = "1" ]; then
+      printf 'would reclaim pid %s (%d MB) %s\n' "$pid" $((rss / 1024)) "${comm##*/}" >&2
+      freed_kb=$((freed_kb + rss))
+    else
+      reclaim_pid "$pid" >/dev/null 2>&1 && freed_kb=$((freed_kb + rss))
+    fi
   done < <(reclaim_candidates)
   awk -v f="$freed_kb" 'BEGIN { printf "%.2f", f / 1048576 }'
 }

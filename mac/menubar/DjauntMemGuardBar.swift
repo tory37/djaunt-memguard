@@ -105,7 +105,8 @@ final class DjauntMemGuardBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let candidates = state["candidates"] as? [[String: Any]] ?? []
         if !candidates.isEmpty {
-            addAction(menu, "Reclaim ~4 GB of idle tabs now", #selector(reclaimSafe))
+            let reclaimTarget = state["reclaim_target_gb"] as? Double ?? 0
+            addAction(menu, String(format: "Reclaim ~%.1f GB of idle tabs now", reclaimTarget), #selector(reclaimSafe))
 
             let reclaimItem = NSMenuItem(
                 title: String(format: "Reclaim one tab — %.1f GB available", reclaimable),

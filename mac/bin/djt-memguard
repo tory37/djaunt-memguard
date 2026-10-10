@@ -58,12 +58,24 @@ cmd_culprits() {
 
 cmd_reclaim() {
   if [ "${1:-}" = "--safe" ]; then
-    local target="${2:-${RECLAIM_TARGET_GB:-4}}"
-    echo "reclaiming up to ${target} GB from SAFE candidates..."
-    echo "freed $(reclaim_safe_until "$target") GB"
+    shift
+    local dry_run=0
+    [ "${1:-}" = "--dry-run" ] && { dry_run=1; shift; }
+    local target="${1:-}"
+    if [ -z "$target" ]; then
+      eval "$(memguard_probe)"
+      target=$(reclaim_target_gb "$LOAD_PCT" "$MEM_TOTAL_GB" "$WARN_LOAD_PCT" "$(safe_reclaimable_gb)")
+      echo "load ${LOAD_PCT}%: target ${target} GB brings it ${RECLAIM_MARGIN_PCT} points under warn (${WARN_LOAD_PCT}%)"
+    fi
+    if [ "$dry_run" = "1" ]; then
+      echo "would free $(reclaim_safe_until "$target" 1) GB (dry run, nothing signalled)"
+    else
+      echo "reclaiming up to ${target} GB from SAFE candidates..."
+      echo "freed $(reclaim_safe_until "$target") GB"
+    fi
     return
   fi
-  [ -n "${1:-}" ] || { echo "usage: memguard reclaim <pid> | --safe <gb>" >&2; exit 1; }
+  [ -n "${1:-}" ] || { echo "usage: memguard reclaim <pid> | --safe [--dry-run] [gb]" >&2; exit 1; }
   reclaim_pid "$1"
 }
 
@@ -179,7 +191,9 @@ djt-memguard <command>
   culprits           memory by owner (claude sessions, apps, Docker) and what to do
   relief             drop the file cache (purge); does not free app memory
   reclaim <pid>      terminate one idle renderer, re-checked against protection
-  reclaim --safe [gb]  reclaim SAFE candidates until roughly [gb] is freed (default 4)
+  reclaim --safe [--dry-run] [gb]
+                     reclaim SAFE candidates until roughly [gb] is freed; the
+                     default brings load under warn (at least 2 GB)
   pause [minutes]    silence relief and alerts (default 60)
   resume             cancel a pause
   log [lines]        recent activity

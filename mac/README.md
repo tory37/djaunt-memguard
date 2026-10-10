@@ -104,7 +104,8 @@ stays until dismissed. Both repeat every 10 minutes while the tier holds.
    critical pressure for ~3s so apps release internal caches, then resets.
    Writes a kernel sysctl, so it ships disabled until tested by hand.
 3. **Reclaim idle tabs** — manual click only. This is the action that
-   actually frees memory. "Reclaim ~4 GB of idle tabs now" is the top item.
+   actually frees memory. "Reclaim ~N GB of idle tabs now" is the top item. N is what brings load
+   back under warn, at least 2 GB.
 
 ## Install
 
@@ -138,7 +139,8 @@ djt-memguard top                what is reclaimable, and what is protected
 djt-memguard culprits           memory by owner (claude sessions, apps, Docker) and what to do
 djt-memguard relief             drop the file cache (does not free app memory)
 djt-memguard reclaim <pid>      terminate one idle renderer, re-checked first
-djt-memguard reclaim --safe [gb] reclaim SAFE candidates until ~gb is freed (default 4)
+djt-memguard reclaim --safe [--dry-run] [gb]
+                                reclaim SAFE candidates until ~gb is freed (default: back under warn)
 djt-memguard pause [minutes]    silence relief and alerts
 djt-memguard log [lines]        recent activity
 djt-memguard uninstall          unload and remove the launch agents
