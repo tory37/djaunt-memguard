@@ -28,6 +28,8 @@ mkdir -p "$MEMGUARD_STATE_DIR"
 . "$MEMGUARD_HOME/lib/notify.sh"
 # shellcheck disable=SC1091
 . "$MEMGUARD_HOME/lib/recorder.sh"
+# shellcheck disable=SC1091
+. "$MEMGUARD_HOME/lib/owners.sh"
 
 is_paused() {
   [ -f "$PAUSE_FILE" ] || return 1
