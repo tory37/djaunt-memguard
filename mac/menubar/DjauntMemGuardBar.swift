@@ -95,11 +95,13 @@ final class DjauntMemGuardBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addInfo(menu, reason)
         menu.addItem(.separator())
 
-        addInfo(menu, String(format: "Memory load        %@%% of RAM", describe("load_pct")))
-        addInfo(menu, String(format: "Swap used          %@ GB", describe("swap_used_gb")))
-        addInfo(menu, String(format: "Swap growth        %@ GB/min", describe("swap_growth_gb_per_min")))
-        addInfo(menu, String(format: "Compressor         %@ GB", describe("compressor_gb")))
+        addMetric(menu, "Memory load", "\(describe("load_pct"))% of RAM")
+        addMetric(menu, "Swap used", "\(describe("swap_used_gb")) GB")
+        addMetric(menu, "Swap growth", "\(describe("swap_growth_gb_per_min")) GB/min")
+        addMetric(menu, "Compressor", "\(describe("compressor_gb")) GB")
         menu.addItem(.separator())
+
+        addMemoryOwners(menu)
 
         let reclaimable = state["reclaimable_gb"] as? Double ?? 0
 
@@ -137,6 +139,105 @@ final class DjauntMemGuardBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addAction(menu, "Quit DjauntMemGuardBar", #selector(quit))
     }
 
+    // MARK: - Where memory is going
+
+    private static let ownerRowsShown = 5
+    private static let valueColumn = NSTextTab(textAlignment: .right, location: 300)
+    private static let sessionIdleColumn = NSTextTab(textAlignment: .right, location: 300)
+    private static let sessionGBColumn = NSTextTab(textAlignment: .right, location: 360)
+    private static let sessionMarkerColumn = NSTextTab(textAlignment: .left, location: 380)
+    private static let sessionNameMaxCharacters = 36
+
+    private func addMemoryOwners(_ menu: NSMenu) {
+        let owners = state["owners"] as? [[String: Any]] ?? []
+        guard !owners.isEmpty else { return }
+
+        addSectionHeader(menu, "Where memory is going")
+        for owner in owners.prefix(Self.ownerRowsShown) {
+            let label = owner["label"] as? String ?? "?"
+            let line = columns([(label, .secondaryLabelColor), (gigabytes(owner["gb"]), .labelColor)],
+                               stops: [Self.valueColumn], size: 12)
+            let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+            item.attributedTitle = line
+            if (owner["kind"] as? String) == "claude-session" {
+                item.submenu = claudeSessionsMenu()
+            } else {
+                item.isEnabled = false
+            }
+            menu.addItem(item)
+        }
+
+        let findings = state["findings"] as? [String] ?? []
+        if !findings.isEmpty {
+            menu.addItem(.separator())
+            findings.forEach { addInfo(menu, $0) }
+        }
+        menu.addItem(.separator())
+    }
+
+    /// List only: sessions are ended from their own terminal, never from here.
+    private func claudeSessionsMenu() -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let sessions = (state["sessions"] as? [[String: Any]] ?? [])
+        let stops = [Self.sessionIdleColumn, Self.sessionGBColumn, Self.sessionMarkerColumn]
+
+        let heading = NSMenuItem(title: "Sessions", action: nil, keyEquivalent: "")
+        heading.attributedTitle = columns(
+            [("Session", .tertiaryLabelColor), ("Idle", .tertiaryLabelColor), ("GB", .tertiaryLabelColor)],
+            stops: stops, size: 11)
+        heading.isEnabled = false
+        submenu.addItem(heading)
+
+        var mcpTotal = 0.0
+        for session in sessions {
+            let name = truncated(session["name"] as? String ?? "?", to: Self.sessionNameMaxCharacters)
+            let idleSeconds = (session["idle_s"] as? NSNumber)?.intValue ?? -1
+            let isStale = session["stale"] as? Bool ?? false
+            mcpTotal += (session["mcp_gb"] as? NSNumber)?.doubleValue ?? 0
+            let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+            item.attributedTitle = columns(
+                [(name, .labelColor), (duration(idleSeconds), .secondaryLabelColor),
+                 (gigabytes(session["gb"]), .labelColor), (isStale ? "stale" : "", .systemOrange)],
+                stops: stops, size: 12)
+            item.isEnabled = false
+            submenu.addItem(item)
+        }
+
+        submenu.addItem(.separator())
+        addInfo(submenu, String(format: "%.1f GB of this is MCP servers (one set per session)", mcpTotal))
+        addInfo(submenu, "Stale = idle 2+ days. /exit it; claude --resume brings it back")
+        return submenu
+    }
+
+    private func columns(_ cells: [(String, NSColor)], stops: [NSTextTab], size: CGFloat) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = stops
+        let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        let line = NSMutableAttributedString()
+        for (index, cell) in cells.enumerated() {
+            let text = index == 0 ? cell.0 : "\t" + cell.0
+            line.append(NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: cell.1, .paragraphStyle: paragraph]))
+        }
+        return line
+    }
+
+    private func gigabytes(_ value: Any?) -> String {
+        String(format: "%.1f GB", (value as? NSNumber)?.doubleValue ?? 0)
+    }
+
+    private func duration(_ seconds: Int) -> String {
+        if seconds < 0 { return "?" }
+        if seconds < 3600 { return "\(seconds / 60)m" }
+        if seconds < 86400 { return "\(seconds / 3600)h" }
+        return "\(seconds / 86400)d"
+    }
+
+    private func truncated(_ text: String, to limit: Int) -> String {
+        text.count <= limit ? text : String(text.prefix(limit - 1)) + "…"
+    }
+
     private func describe(_ key: String) -> String {
         if let value = state[key] as? Double { return String(format: "%.2f", value) }
         if let value = state[key] as? Int { return "\(value)" }
@@ -147,6 +248,22 @@ final class DjauntMemGuardBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
         item.attributedTitle = NSAttributedString(
             string: text, attributes: [.font: NSFont.boldSystemFont(ofSize: 13)])
+        menu.addItem(item)
+    }
+
+    private func addSectionHeader(_ menu: NSMenu, _ text: String) {
+        if #available(macOS 14.0, *) {
+            menu.addItem(.sectionHeader(title: text))
+        } else {
+            addHeader(menu, text)
+        }
+    }
+
+    private func addMetric(_ menu: NSMenu, _ label: String, _ value: String) {
+        let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        item.attributedTitle = columns([(label, .secondaryLabelColor), (value, .secondaryLabelColor)],
+                                       stops: [Self.valueColumn], size: 11)
+        item.isEnabled = false
         menu.addItem(item)
     }
 
