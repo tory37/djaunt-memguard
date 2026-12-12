@@ -1,9 +1,11 @@
 """Desktop alerts through notify-send. Nothing here waits: output is read when it arrives."""
 import os
+import signal
 import subprocess
+import time
 
 APP_NAME = "Djaunt MemGuard"
-RECLAIM_ACTION = "reclaim"
+ANNOUNCEMENT_RETRY_SECONDS = 5
 
 
 def escape_markup(text):
@@ -60,11 +62,6 @@ class BackgroundCommands:
         self.running.append(started)
         return started
 
-    def stop(self, command):
-        command.on_line = command.on_exit = None
-        if command.process.poll() is None:
-            command.process.terminate()
-
     def open_fds(self):
         return {command.fd: command for command in self.running if not command.output_ended}
 
@@ -75,48 +72,81 @@ class BackgroundCommands:
 
 
 class Notifier:
-    def __init__(self, commands, log, on_reclaim_click):
+    """One replaceable alert for the current tier, plus announcements that nothing replaces."""
+
+    def __init__(self, commands, log, on_click, clock=time.monotonic):
         self.commands = commands
         self.log = log
-        self.on_reclaim_click = on_reclaim_click
+        self.on_click = on_click
+        self.clock = clock
         self.current = None
-        self.notification_id = None
         self.delivery_failed = False
+        self.undelivered = []
 
-    def send(self, title, body, urgency="normal", reclaim_label=None):
-        """Replaces the previous alert. Each alert keeps at most one notify-send alive."""
-        if self.current:
-            self.commands.stop(self.current)
-        options = [f"--app-name={APP_NAME}", f"--urgency={urgency}"]
-        extras = ["--print-id"]
-        if self.notification_id:
-            extras.append(f"--replace-id={self.notification_id}")
-        if reclaim_label:
-            extras.append(f"--action={RECLAIM_ACTION}={reclaim_label}")
-        message = [title, escape_markup(body)]
+    def send(self, alert):
+        self.withdraw()
+        options = [f"--app-name={APP_NAME}", f"--urgency={alert.urgency}"]
+        message = [alert.title, escape_markup(alert.body)]
+        button_names = {name for name, _, _ in alert.buttons}
+        # --wait keeps notify-send alive, which is what lets withdraw() close the alert later.
+        extras = ["--wait", *(f"--action={name}={label}" for name, label, _ in alert.buttons)]
+
+        def click(line):
+            if line in button_names:
+                self.on_click(line)
 
         def retry_plain(exit_code, _last_line):
             if exit_code != 0:
-                self._start(["notify-send", *options, *message], self._mark_failure)
+                self._start(["notify-send", *options, *message], None, self._mark_failure)
 
-        self._start(["notify-send", *options, *extras, *message], retry_plain)
+        self._start(["notify-send", *options, *extras, *message], click, retry_plain)
 
-    def _start(self, command, on_exit):
+    def withdraw(self):
+        """Closes the current alert. Replacing it by ID instead would make GNOME show a banner even for a quiet update."""
+        if not self.current:
+            return
+        self.current.on_line = self.current.on_exit = None
+        if self.current.process.poll() is None:
+            self.current.process.send_signal(signal.SIGINT)
+        self.current = None
+
+    def _start(self, command, on_line, on_exit):
         self.delivery_failed = False
         try:
-            self.current = self.commands.start(command, self._read_line, on_exit)
+            self.current = self.commands.start(command, on_line, on_exit)
         except OSError as error:
             self.current = None
             self.delivery_failed = True
             self.log(f"alert not shown: {error}")
 
-    def _read_line(self, line):
-        if line.isdigit():
-            self.notification_id = int(line)
-        elif line == RECLAIM_ACTION:
-            self.on_reclaim_click()
-
     def _mark_failure(self, exit_code, _last_line):
         if exit_code != 0:
             self.delivery_failed = True
             self.log(f"alert not shown: notify-send exited {exit_code}")
+
+    def announce(self, alert, on_delivered=lambda: None):
+        """Shown on its own and never replaced. Tried again until notify-send accepts it."""
+        command = [
+            "notify-send", f"--app-name={APP_NAME}", f"--urgency={alert.urgency}", alert.title, escape_markup(alert.body),
+        ]
+
+        def check_delivery(exit_code, _last_line):
+            if exit_code == 0:
+                on_delivered()
+            else:
+                self._retry_later(alert, on_delivered, f"notify-send exited {exit_code}")
+
+        try:
+            self.commands.start(command, on_exit=check_delivery)
+        except OSError as error:
+            self._retry_later(alert, on_delivered, error)
+
+    def _retry_later(self, alert, on_delivered, problem):
+        self.log(f"not shown yet, will try again: {alert.title} ({problem})")
+        self.undelivered.append((self.clock() + ANNOUNCEMENT_RETRY_SECONDS, alert, on_delivered))
+
+    def retry_undelivered(self):
+        due = [entry for entry in self.undelivered if entry[0] <= self.clock()]
+        self.undelivered = [entry for entry in self.undelivered if entry not in due]
+        for _, alert, on_delivered in due:
+            self.announce(alert, on_delivered)

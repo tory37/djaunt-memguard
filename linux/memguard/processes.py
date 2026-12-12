@@ -70,6 +70,20 @@ class ProcessScanner:
         self.identities = identities
         return ProcessTable(processes, time.monotonic())
 
+    def start_ticks(self, pid):
+        """Start time of whatever has this PID now, or None."""
+        try:
+            stat = self._read(f"{pid}/stat")
+        except OSError:
+            return None
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+
+    def working_directory(self, pid):
+        try:
+            return os.readlink(f"{self.proc_root}/{pid}/cwd")
+        except OSError:
+            return None
+
     def _read(self, relative_path):
         with open(f"{self.proc_root}/{relative_path}", "rb") as source:
             return source.read().decode("utf-8", "replace")

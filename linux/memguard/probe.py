@@ -29,16 +29,23 @@ def read_meminfo_kb(proc_root):
     return meminfo
 
 
-def read_pressure_avg10(proc_root):
-    """Returns (some, full), or (None, None) on a kernel without PSI."""
+def read_pressure(proc_root):
+    """Returns (some avg10, full avg10, full total in usec), all None on a kernel without PSI."""
     text = read_text_or_none(f"{proc_root}/pressure/memory")
     if not text:
-        return None, None
-    averages = {}
+        return None, None, None
+    averages, totals = {}, {}
     for line in text.splitlines():
-        kind, avg10, *_ = line.split()
+        kind, avg10, *_, total = line.split()
         averages[kind] = float(avg10.partition("=")[2])
-    return averages.get("some"), averages.get("full")
+        totals[kind] = int(total.partition("=")[2])
+    return averages.get("some"), averages.get("full"), totals.get("full")
+
+
+def read_oom_kill_count(proc_root):
+    """Processes the kernel has OOM-killed since boot, containers included."""
+    _, found, rest = (read_text_or_none(f"{proc_root}/vmstat") or "").partition("\noom_kill ")
+    return int(rest.split(None, 1)[0]) if found else None
 
 
 def read_zram_ram_gb(proc_root, sys_root):
@@ -60,7 +67,7 @@ def read_sample(proc_root="/proc", sys_root="/sys"):
     total_kb = meminfo["MemTotal"]
     swap_total_kb = meminfo.get("SwapTotal", 0)
     swap_free_kb = meminfo.get("SwapFree", 0)
-    psi_some, psi_full = read_pressure_avg10(proc_root)
+    psi_some, psi_full, psi_full_total_usec = read_pressure(proc_root)
     return SimpleNamespace(
         epoch=int(time.time()),
         mem_total_gb=total_kb / KB_PER_GB,
@@ -74,6 +81,8 @@ def read_sample(proc_root="/proc", sys_root="/sys"):
         zram_ram_gb=read_zram_ram_gb(proc_root, sys_root),
         psi_some_avg10=psi_some,
         psi_full_avg10=psi_full,
+        psi_full_total_usec=psi_full_total_usec,
+        oom_kill_count=read_oom_kill_count(proc_root),
     )
 
 
@@ -93,3 +102,25 @@ class SwapGrowth:
         if elapsed < self.window_seconds:
             return 0.0
         return max(0.0, (swap_used_gb - oldest_used_gb) * 60 / elapsed)
+
+
+class StallMeter:
+    """Percent of recent time everything was stalled on memory. Reacts in
+    seconds, where the kernel's own avg10 lags."""
+
+    def __init__(self, window_seconds):
+        self.window_seconds = window_seconds
+        self.history = deque()
+
+    def update(self, now, full_total_usec):
+        """Returns None without PSI or until there is a full window of history."""
+        if full_total_usec is None:
+            return None
+        self.history.append((now, full_total_usec))
+        while len(self.history) > 2 and now - self.history[1][0] >= self.window_seconds:
+            self.history.popleft()
+        oldest_time, oldest_total_usec = self.history[0]
+        elapsed = now - oldest_time
+        if elapsed < self.window_seconds:
+            return None
+        return min(100.0, (full_total_usec - oldest_total_usec) / 10_000 / elapsed)

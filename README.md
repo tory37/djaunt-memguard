@@ -17,7 +17,11 @@ Each platform lives in its own top-level folder with its own probe, tiers, and
 UI. The approach carries over between operating systems; the signals do not.
 
 `bin/djt-memguard` runs the CLI for the platform you are on. The commands are
-the same on both.
+the same on both, plus `stop` and `report` on Linux.
+
+On macOS, only your click or command ends a process. On Linux there is one
+exception: at the brink of a lock-up, MemGuard stops one thing and tells you
+what and why. See [`linux/README.md`](linux/README.md#last-resort-stop).
 
 ## Layout
 

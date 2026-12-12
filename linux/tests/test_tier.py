@@ -25,8 +25,8 @@ class RawTierTest(unittest.TestCase):
     def test_available_memory_boundaries(self):
         self.assertEqual(CRITICAL, self.tier(available_pct=6.9)[0])
         self.assertEqual(WARN, self.tier(available_pct=7.1)[0])
-        self.assertEqual(WARN, self.tier(available_pct=11.9)[0])
-        self.assertEqual(OK, self.tier(available_pct=12.1)[0])
+        self.assertEqual(WARN, self.tier(available_pct=19.9)[0])
+        self.assertEqual(OK, self.tier(available_pct=20.1)[0])
 
     def test_pressure_stalls(self):
         self.assertEqual(WARN, self.tier(available_pct=40, psi=(10.0, 0.0))[0])

@@ -4,6 +4,7 @@ import os
 from types import SimpleNamespace
 
 from . import identity
+from .jobs import was_left_by_a_terminal
 
 DEFAULT_SESSIONS_DIR = os.path.expanduser("~/.claude/sessions")
 UNKNOWN_IDLE_SECONDS = -1
@@ -40,6 +41,10 @@ def attribute(process, table):
     engine = identity.container_engine(process)
     if engine:
         return engine, engine, f"{engine.capitalize()} containers", HELPER, False
+
+    outermost = next((m for m in reversed(lineage) if not identity.is_user_manager(m)), process)
+    if was_left_by_a_terminal(outermost, table):
+        return "terminal", "left-running", "Left running after a terminal closed", HELPER, False
 
     app = identity.desktop_app(process)
     if any(identity.is_interactive_root(member) for member in lineage):

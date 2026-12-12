@@ -1,4 +1,5 @@
 """The djt-memguard command line on Linux."""
+import contextlib
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import time
 
 from . import service
+from .alerts import stop_label
 from .candidates import KB_PER_MB, protection_reason
 from .config import load_config
 from .culprits import format_duration, gb, is_stale, rolled_up, sessions_of
@@ -13,7 +15,9 @@ from .probe import read_sample
 from .reclaim import Refused, choose_until, terminate, total_gb
 from .relief import run_relief
 from .state import StateDir, build_state, target_for
+from .stopping import stop_and_wait
 from .survey import Surveyor
+from .targets import GRADLE, JOB, make_target, program_name
 from .tier import TIER_NAMES, evaluate_raw_tier
 
 HELP = """\
@@ -22,12 +26,18 @@ djt-memguard <command>
   status             current tier and all metrics (default)
   top                what is reclaimable, and what is protected
   culprits           memory by owner (claude sessions, Gradle, containers, apps) and what to do
+  stop               what you could stop, and what the last-resort stop would pick; ends nothing
+  stop gradle [--dry-run]
+                     stop the Gradle and Kotlin daemons, and any build they run
+  stop <pid> [--dry-run]
+                     stop one process and what it started
+  report [--open]    write the full picture to a file, and open it
   relief             compress idle background apps into swap; ends nothing
   reclaim <pid>      terminate one idle renderer, re-checked against protection
   reclaim --safe [--dry-run] [gb]
                      reclaim SAFE candidates until roughly [gb] is freed; the
                      default lifts available memory back over warn (at least 1 GB)
-  pause [minutes]    silence relief and alerts (default 60)
+  pause [minutes]    silence relief and alerts (default 60); the last-resort stop stays on
   resume             cancel a pause
   log [lines]        recent activity
   json               print the current state
@@ -37,12 +47,19 @@ djt-memguard <command>
                      opt-in, uses sudo: the kernel OOM-kills a process instead of freezing
   uninstall-thrash-guard
                      undo install-thrash-guard
+
+The daemon ends something on its own in one case only: when the machine is about
+to lock up. It then stops one thing and tells you what and why. Turn that off
+with ENABLE_EMERGENCY_STOP=0 in ~/.djaunt/memguard/config.env.
 """
 
 TIER_COLORS = {"OK": "32", "WARN": "33", "CRITICAL": "31"}
 BOLD = "1"
 PROTECTED_SAMPLE_MIN_MB = 50
 PROTECTED_SAMPLE_SIZE = 12
+MIN_LISTED_MB = 50
+RANKING_SIZE = 6
+DESKTOP_VARIABLES = {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"}
 
 
 def styled(text, code):
@@ -95,11 +112,21 @@ class Cli:
             show("swap", "none")
         show("zram cost", or_unavailable(sample.zram_ram_gb, "{:.2f} GB of RAM holds the compressed swap"))
         show("reclaimable", f"{total_gb(survey.candidates):.1f} GB from idle renderers")
+        show("last-resort stop", self.describe_last_resort())
+        last_emergency = self.state_dir.read_emergency()
+        show("last emergency stop", last_emergency["summary"] if last_emergency else "never")
         show("thrash guard", self.describe_thrash_guard())
         paused_until = self.state_dir.paused_until()
         if paused_until:
-            print(f"\n  paused until {time.strftime('%H:%M', time.localtime(paused_until))}")
+            print(f"\n  alerts paused until {time.strftime('%H:%M', time.localtime(paused_until))}")
         print()
+
+    def describe_last_resort(self):
+        config = self.config
+        if not config.ENABLE_EMERGENCY_STOP:
+            return "off (ENABLE_EMERGENCY_STOP=0)"
+        return (f"on, at {config.EMERGENCY_AVAILABLE_PCT}% available with everything stalled, "
+                f"or {config.EMERGENCY_FLOOR_AVAILABLE_PCT}% with swap full")
 
     @staticmethod
     def describe_thrash_guard():
@@ -114,7 +141,8 @@ class Cli:
         sample, tier, _, reason, _ = self.read_tier()
         survey = self.surveyor.survey_with_idle_check()
         paused = self.state_dir.paused_until() is not None
-        print(json.dumps(build_state(sample, tier, reason, survey, paused, self.config), indent=2))
+        state = build_state(sample, tier, reason, survey, paused, self.config, self.state_dir.read_emergency())
+        print(json.dumps(state, indent=2))
 
     def top(self):
         survey = self.surveyor.survey_with_idle_check()
@@ -137,7 +165,9 @@ class Cli:
         print(f"\n  total reclaimable: {total_gb(survey.candidates):.2f} GB\n")
 
     def culprits(self):
-        survey = self.surveyor.survey()
+        self.print_culprits(self.surveyor.survey())
+
+    def print_culprits(self, survey):
         stale_days = self.config.STALE_SESSION_DAYS
         print(styled("Where memory is going", BOLD))
         for owner in rolled_up(survey.owners)[:10]:
@@ -152,6 +182,106 @@ class Cli:
             for finding in survey.findings:
                 print(f"  - {finding}")
         print()
+
+    def stop(self, arguments):
+        dry_run = "--dry-run" in arguments
+        unless_building = "--unless-building" in arguments
+        identities = None
+        if "--only" in arguments:
+            identities = parse_identities(arguments[arguments.index("--only") + 1])
+        subject = arguments[0] if arguments and not arguments[0].startswith("-") else None
+
+        view = self.surveyor.survey_with_idle_check()
+        if identities is None and subject is None:
+            self.print_stop_choices(view)
+            return
+        if identities is not None:
+            target = self.target_from_alert(view, identities, is_gradle=subject == "gradle")
+        elif subject == "gradle":
+            target = view.choices.gradle
+        else:
+            target = self.target_for_pid(view, parse_number_argument(subject, int))
+        if target is None:
+            self.give_up("Gradle is not running" if identities is None else "it is already gone, so nothing was stopped")
+        if target.build_running and unless_building:
+            self.give_up("a Gradle build started since that alert, so nothing was stopped. "
+                         "To stop it anyway: djt-memguard stop gradle")
+
+        for process in target.processes:
+            print(f"{'would stop' if dry_run else 'stopping'} pid {process.pid} "
+                  f"({process.footprint_kb // KB_PER_MB} MB) {program_name(process)}")
+        if target.build_running:
+            print("a build is running and will fail")
+        if dry_run:
+            print(f"would free about {gb(target.kb)} GB (dry run, nothing signalled)")
+            return
+        self.state_dir.log(f"stopping {target.label} on request (pid {' '.join(str(p.pid) for p in target.processes)})")
+        signalled, all_gone = stop_and_wait(target, self.surveyor.scanner, self.config.STOP_GRACE_SECONDS)
+        if not signalled:
+            self.give_up("it is already gone, so nothing was stopped")
+        if not all_gone:
+            self.give_up(f"{target.label} did not exit")
+        print(f"Stopped {target.label}. It held about {gb(target.kb)} GB.")
+
+    def give_up(self, problem):
+        """Printed to stdout because an alert click shows the last line."""
+        self.state_dir.log(f"stop: {problem}")
+        print(f"{problem[0].upper()}{problem[1:]}.")
+        sys.exit(1)
+
+    @staticmethod
+    def target_from_alert(view, identities, is_gradle):
+        """Only the exact processes the alert named. A recycled PID has another start time and drops out."""
+        processes = [
+            process for process in view.table
+            if (process.pid, process.start_ticks) in identities and view.rules.allows(process)
+        ]
+        if not processes:
+            return None
+        if is_gradle:
+            target = make_target(GRADLE, "Gradle", processes)
+            target.build_running = bool(view.choices.gradle and view.choices.gradle.build_running)
+            return target
+        largest = max(processes, key=lambda process: process.footprint_kb)
+        return make_target(JOB, program_name(largest), processes)
+
+    def target_for_pid(self, view, pid):
+        process = view.table.get(pid)
+        if process is None:
+            sys.exit(f"pid {pid} does not exist")
+        reason = view.rules.never_reason(process)
+        if reason:
+            self.state_dir.log(f"REFUSED stop of pid {pid}: {reason}")
+            sys.exit(f"refusing: pid {pid} ({process.comm}): {reason}")
+        return view.choices.for_pid(pid)
+
+    def print_stop_choices(self, view):
+        print(styled("What you can stop", BOLD))
+        offered = [target for target in view.choices.restartable() if target.kb >= MIN_LISTED_MB * KB_PER_MB]
+        for target in offered:
+            command = "stop gradle" if target.kind == GRADLE else f"stop {target.root_pid}"
+            print(f"  {gb(target.kb):>6} GB  {stop_label(target):<44} djt-memguard {command}")
+        if not offered:
+            print("  nothing restartable is using much memory")
+        print(f"\n{styled('What the last-resort stop would pick, in order, if it had to act now', BOLD)}")
+        ranking = self.surveyor.emergency_ranking(view, read_sample())
+        for target in ranking[:RANKING_SIZE]:
+            print(f"  {gb(target.kb):>6} GB  {target.label} ({len(target.processes)} procs)")
+        if not ranking:
+            print("  nothing: it would leave everything alone")
+        print()
+
+    def report(self, arguments):
+        view = self.surveyor.survey_with_idle_check()
+        sample = read_sample()
+        _, reason = evaluate_raw_tier(sample, self.config)
+        with open(self.state_dir.report_file, "w", encoding="utf-8") as report, contextlib.redirect_stdout(report):
+            print(f"Djaunt MemGuard, {time.strftime('%Y-%m-%d %H:%M')}: {reason}\n")
+            self.print_culprits(view)
+            self.print_stop_choices(view)
+        print(self.state_dir.report_file)
+        if "--open" in arguments:
+            subprocess.run(["xdg-open", self.state_dir.report_file], env=desktop_environment(), check=False)
 
     def relief(self):
         print(run_relief(self.config, self.state_dir.log))
@@ -212,7 +342,9 @@ class Cli:
     def pause(self, arguments):
         minutes = parse_number_argument(arguments[0], int) if arguments else 60
         self.state_dir.pause(minutes)
-        print(f"paused for {minutes} minutes")
+        print(f"alerts and relief are paused for {minutes} minutes")
+        if self.config.ENABLE_EMERGENCY_STOP:
+            print("the last-resort stop stays on: at the brink of a lock-up it still ends one thing and tells you")
 
     def resume(self):
         self.state_dir.resume()
@@ -225,6 +357,25 @@ class Cli:
             return
         with open(self.state_dir.log_file, encoding="utf-8") as log_file:
             print("".join(log_file.readlines()[-line_count:]), end="")
+
+
+def desktop_environment():
+    """A service started before the graphical session lacks DISPLAY and friends, so ask systemd for them."""
+    shown = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, check=False)
+    environment = dict(os.environ)
+    for line in shown.stdout.splitlines():
+        key, _, value = line.partition("=")
+        if key in DESKTOP_VARIABLES:
+            environment[key] = value
+    return environment
+
+
+def parse_identities(text):
+    """Reads "pid:start,pid:start", the form alerts pass to stop --only."""
+    try:
+        return {tuple(int(number) for number in pair.split(":")) for pair in text.split(",")}
+    except ValueError:
+        sys.exit(f"not a valid list of processes: {text}")
 
 
 def parse_number_argument(text, number_type):
@@ -254,7 +405,7 @@ def main(arguments):
             sys.exit(f"{' '.join(error.cmd)} failed")
     elif command in ("status", "json", "top", "culprits", "relief", "resume"):
         getattr(Cli(), command)()
-    elif command in ("reclaim", "pause", "log"):
+    elif command in ("reclaim", "stop", "report", "pause", "log"):
         getattr(Cli(), command)(rest)
     else:
         sys.exit(f"unknown command: {command} (try 'djt-memguard help')")

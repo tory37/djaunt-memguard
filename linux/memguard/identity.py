@@ -14,6 +14,15 @@ CHROMIUM_BROWSERS = {
 }
 FIREFOX_BROWSERS = {"firefox", "firefox-bin", "firefox-esr", "librewolf", "waterfox", "floorp", "zen", "zen-bin"}
 
+EDITORS = {"code", "code-insiders", "codium", "cursor"}
+# Run inside a terminal, but hold unsaved work, a login, or an agent's session.
+TERMINAL_PROGRAMS = {
+    "vim", "nvim", "vi", "emacs", "nano", "hx", "micro", "ssh", "mosh-client", "sudo", "su", "less", "man",
+    "codex", "gemini", "opencode", "aider",
+}
+SHELL_OPTIONS_WITH_VALUE = {"--init-file", "--rcfile", "-o", "+o", "-O", "+O"}
+
+GRADLE_CLIENT_MARKERS = ("org.gradle.wrapper.GradleWrapperMain", "org.gradle.launcher.GradleMain")
 GRADLE_MARKERS = (
     "org.gradle.launcher.daemon", "GradleDaemon", "KotlinCompileDaemon",
     "GradleWorkerMain", "worker.org.gradle.process",
@@ -24,6 +33,9 @@ DOCKER_CGROUP = re.compile(r"/docker-[0-9a-f]+\.scope|/docker/[0-9a-f]{12,}|/(do
 PODMAN_CGROUP = re.compile(r"/libpod-|/podman\.service")
 DOCKER_COMMANDS = {"dockerd", "containerd", "containerd-shim", "docker-proxy"}
 PODMAN_COMMANDS = {"conmon"}
+# Runs what a Flatpak app starts on the host, such as an editor's terminals.
+FLATPAK_HOST_UNIT = "flatpak-session-helper.service"
+FLATPAK_HOST_COMMAND = "flatpak-session"
 
 SYSTEMD_ESCAPE = re.compile(r"\\x([0-9a-f]{2})")
 DBUS_ACTIVATED_UNIT = re.compile(r"^dbus-:[\d.]+-(.+)$")
@@ -48,11 +60,45 @@ def is_shell(process):
 
 
 def is_claude(process):
-    return process.comm == "claude" or process.executable == "claude"
+    # Some sessions run the versioned binary directly, which is then named after its version.
+    is_versioned_binary = "/claude/versions/" in process.command.split("\0", 1)[0]
+    return process.comm == "claude" or process.executable == "claude" or is_versioned_binary
 
 
 def is_gradle(process):
     return process.executable.startswith("java") and any(marker in process.command for marker in GRADLE_MARKERS)
+
+
+def is_gradle_client(process):
+    """The short-lived process that waits while a build runs."""
+    return process.executable.startswith("java") and any(
+        marker in process.command for marker in GRADLE_CLIENT_MARKERS
+    )
+
+
+def is_interactive_shell(process):
+    """A shell someone types into, not one running a script or a -c command."""
+    if not is_shell(process):
+        return False
+    skip_value = False
+    for argument in process.arguments[1:]:
+        if skip_value:
+            skip_value = False
+        elif argument in SHELL_OPTIONS_WITH_VALUE:
+            skip_value = True
+        elif argument.startswith("--"):
+            continue
+        elif not argument.startswith(("-", "+")) or "c" in argument:
+            return False
+    return True
+
+
+def is_editor(process):
+    return process.executable in EDITORS
+
+
+def is_user_manager(process):
+    return process.comm in ("systemd", "(sd-pam)")
 
 
 def is_flatpak_launch_script(process):
@@ -70,6 +116,10 @@ def is_flatpak_launch_script(process):
 def is_interactive_root(process):
     """A shell on a terminal, or a program that hosts remote or detached shells."""
     return (is_shell(process) and process.tty != 0) or process.comm in MULTIPLEXERS_AND_REMOTES
+
+
+def is_flatpak_host(process):
+    return process.comm == FLATPAK_HOST_COMMAND
 
 
 def is_browser(process):

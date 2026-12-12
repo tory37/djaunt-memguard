@@ -5,7 +5,7 @@ import time
 
 from .candidates import protection_reason
 from .culprits import is_stale, rolled_up, sessions_of
-from .probe import KB_PER_GB
+from .probe import KB_PER_GB, read_text_or_none
 from .reclaim import reclaim_target_gb, safe_only, total_gb
 from .tier import TIER_NAMES
 
@@ -21,6 +21,10 @@ def default_state_dir():
     return os.environ.get("MEMGUARD_STATE_DIR") or os.path.expanduser("~/.djaunt/memguard")
 
 
+def boot_id():
+    return (read_text_or_none("/proc/sys/kernel/random/boot_id") or "").strip()
+
+
 def rounded(value, digits=2):
     return None if value is None else round(value, digits)
 
@@ -30,7 +34,7 @@ def target_for(sample, survey, config):
     return reclaim_target_gb(sample.available_pct, sample.mem_total_gb, safe_gb, config)
 
 
-def build_state(sample, tier, reason, survey, paused, config):
+def build_state(sample, tier, reason, survey, paused, config, last_emergency=None):
     return {
         "epoch": sample.epoch,
         "tier": tier,
@@ -46,6 +50,9 @@ def build_state(sample, tier, reason, survey, paused, config):
         "swap_growth_gb_per_min": rounded(sample.swap_growth_gb_per_min),
         "compressor_gb": rounded(sample.zram_ram_gb),
         "paused": paused,
+        "last_emergency_stop": last_emergency and {key: last_emergency[key] for key in ("epoch", "summary")},
+        "oom_kills_seen": sample.oom_kill_count,
+        "boot_id": boot_id(),
         "reclaimable_gb": rounded(total_gb(survey.candidates)),
         "reclaim_target_gb": rounded(target_for(sample, survey, config), 1),
         "owners": [
@@ -78,6 +85,8 @@ class StateDir:
         self.pause_file = os.path.join(self.path, "paused-until")
         self.lock_file = os.path.join(self.path, "daemon.lock")
         self.incident_dir = os.path.join(self.path, "incidents")
+        self.emergency_file = os.path.join(self.path, "last-emergency.json")
+        self.report_file = os.path.join(self.path, "report.txt")
 
     def log(self, message):
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
@@ -106,22 +115,44 @@ class StateDir:
         if os.path.exists(self.pause_file):
             os.remove(self.pause_file)
 
+    @staticmethod
+    def _write_json(path, content):
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as json_file:
+            json.dump(content, json_file, indent=2)
+            json_file.write("\n")
+        os.replace(temporary, path)
+
+    @staticmethod
+    def _read_json(path):
+        try:
+            with open(path, encoding="utf-8") as json_file:
+                return json.load(json_file)
+        except (OSError, ValueError):
+            return None
+
     def publish(self, state):
-        temporary = f"{self.state_json}.tmp"
-        with open(temporary, "w", encoding="utf-8") as state_file:
-            json.dump(state, state_file, indent=2)
-            state_file.write("\n")
-        os.replace(temporary, self.state_json)
+        self._write_json(self.state_json, state)
 
     def read_published(self, max_age_seconds=STATE_FRESH_SECONDS):
         """The daemon's last state, or None when it is missing, broken, or old."""
-        try:
-            with open(self.state_json, encoding="utf-8") as state_file:
-                state = json.load(state_file)
-            age_seconds = time.time() - state["epoch"]
-        except (OSError, ValueError, KeyError, TypeError):
+        state = self._read_json(self.state_json)
+        if not isinstance(state, dict) or "epoch" not in state:
             return None
-        return state if 0 <= age_seconds <= max_age_seconds else None
+        return state if 0 <= time.time() - state["epoch"] <= max_age_seconds else None
+
+    def oom_kills_seen_this_boot(self):
+        """Survives a daemon restart, so a kill that took the daemon down is still reported."""
+        state = self.read_published(max_age_seconds=float("inf"))
+        if not state or state.get("boot_id") != boot_id():
+            return None, None
+        return state.get("oom_kills_seen"), state["epoch"]
+
+    def save_emergency(self, emergency):
+        self._write_json(self.emergency_file, emergency)
+
+    def read_emergency(self):
+        return self._read_json(self.emergency_file)
 
     def record_incident(self, tier_name, reason, sample, survey, own_uid):
         os.makedirs(self.incident_dir, exist_ok=True)

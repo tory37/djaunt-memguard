@@ -57,13 +57,15 @@ class FakeMachine:
         self.write(f"proc/{pid}/cgroup", f"0::{cgroup}\n")
         self.write(f"proc/{pid}/oom_score_adj", f"{oom_score_adj}\n")
 
-    def set_memory(self, available_pct, swap_total_kb=8_388_604, swap_free_kb=8_000_000, psi=(0.0, 0.0), zram_bytes=None):
+    def set_memory(self, available_pct, swap_total_kb=8_388_604, swap_free_kb=8_000_000, psi=(0.0, 0.0), zram_bytes=None, full_stall_usec=0,
+                   oom_kills=0):
         self.write("proc/meminfo", f"MemTotal: {TOTAL_KB} kB\nMemAvailable: {int(TOTAL_KB * available_pct / 100)} kB\n"
                                    f"SwapTotal: {swap_total_kb} kB\nSwapFree: {swap_free_kb} kB\n")
         if psi:
             self.write("proc/pressure/memory", "".join(
-                f"{kind} avg10={value:.2f} avg60=0.00 avg300=0.00 total=0\n" for kind, value in zip(("some", "full"), psi)
+                f"{kind} avg10={value:.2f} avg60=0.00 avg300=0.00 total={full_stall_usec}\n" for kind, value in zip(("some", "full"), psi)
             ))
+        self.write("proc/vmstat", f"nr_free_pages 1\noom_kill {oom_kills}\nnuma_hit 1\n")
         swaps = "Filename Type Size Used Priority\n"
         if zram_bytes is not None:
             swaps += "/dev/zram0 partition 8388604 1 100\n"
@@ -120,6 +122,15 @@ class FakeMachine:
         self.add(600, SYSTEMD_USER_PID, "com.discordapp.", ["/bin/bash", "/app/bin/com.discordapp.Discord"], mb=1,
                  cgroup=DISCORD_SCOPE)
         self.add(601, 600, "Discord", ["/app/discord/Discord --type=renderer"], mb=400, cgroup=DISCORD_SCOPE)
+
+    def add_leaking_dev_server(self):
+        """July 22: a next-server grew to 7.3 GB under npm in an editor terminal."""
+        self.add(800, 110, "npm run dev", ["npm run dev"], mb=60, tty=PTS_0, cgroup=VSCODE_OWN_SCOPE)
+        self.add(801, 800, "sh", ["sh", "-c", "next dev"], mb=1, tty=PTS_0, cgroup=VSCODE_OWN_SCOPE)
+        self.add(802, 801, "next-server (v1", ["next-server (v16.2.6)"], mb=7475, tty=PTS_0, cgroup=VSCODE_OWN_SCOPE)
+
+    def remove_process(self, pid):
+        shutil.rmtree(f"{self.proc}/{pid}")
 
     def add_containers(self):
         self.add(700, 1, "dockerd", ["/usr/bin/dockerd"], mb=60, uid=0, cgroup="/system.slice/docker.service")
