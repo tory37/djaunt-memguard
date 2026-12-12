@@ -1,0 +1,18 @@
+#!/bin/bash
+# Runs the CLI for this platform.
+set -euo pipefail
+
+self="${BASH_SOURCE[0]}"
+# macOS readlink has no -f before 12.3, so follow the links by hand.
+while [ -L "$self" ]; do
+  link_dir="$(cd -P "$(dirname "$self")" && pwd)"
+  self="$(readlink "$self")"
+  case "$self" in /*) ;; *) self="$link_dir/$self" ;; esac
+done
+repo_root="$(cd -P "$(dirname "$self")/.." && pwd)"
+
+case "$(uname -s)" in
+  Darwin) exec "$repo_root/mac/bin/djt-memguard" "$@" ;;
+  Linux)  exec "$repo_root/linux/bin/djt-memguard" "$@" ;;
+  *) echo "djt-memguard supports macOS and Linux, not $(uname -s)" >&2; exit 1 ;;
+esac
